@@ -313,8 +313,14 @@ def test_comment_reply_banner_stays_hidden_until_reply_is_clicked(browser, authe
 @pytest.mark.parametrize("journey,path", CORE_WORKFLOWS, ids=[item[0] for item in CORE_WORKFLOWS])
 def test_critical_journey_is_responsive_error_free_and_accessible(authenticated_page, journey, path):
     page, viewport_name, console_errors = authenticated_page
-    response = page.goto(f"{BASE_URL}{path}", wait_until="networkidle")
+    # Preferences checks push support asynchronously. Wait for the selected
+    # tab and its controls, independent of background network activity.
+    notifications = journey == "personal-notifications"
+    response = page.goto(f"{BASE_URL}{path}", wait_until="load" if notifications else "networkidle")
     assert response and response.ok, f"{journey} returned HTTP {response.status if response else 'no response'}"
+    if notifications:
+        page.locator('#pref-tab-notifications[aria-selected="true"]').wait_for(state="visible")
+        page.locator("#pref-panel-notifications [data-web-push-toggle]").wait_for(state="visible")
     assert page.locator("main").is_visible(), f"{journey} has no visible main region at {viewport_name} width"
     if viewport_name == "wide-desktop":
         main_box = page.locator("main").bounding_box()
