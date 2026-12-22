@@ -86,7 +86,7 @@ def test_contract_alerts_run_in_the_worker_at_most_every_quarter_hour(app, monke
         assert app_module.process_contract_alerts() == 0
     assert len(runs) == 1
     worker = (ROOT / "tools/outbox_worker.py").read_text()
-    assert "process_contract_alerts()" in worker and "purge_expired_rows()" in worker
+    assert "process_contract_alerts," in worker and "purge_expired_rows," in worker
 
 
 def test_pages_paint_at_once_and_load_the_experience_stylesheet(client):

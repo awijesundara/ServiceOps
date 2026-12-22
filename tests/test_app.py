@@ -1270,6 +1270,7 @@ def test_durable_smtp_signed_webhook_and_teams_delivery(monkeypatch, app):
 
     class FakeSMTP:
         def __init__(self, host, port, timeout):
+            assert not db.session().in_transaction()
             assert (host, port, timeout) == ("smtp.example.test", 587, 10)
         def __enter__(self):
             return self
@@ -1289,6 +1290,7 @@ def test_durable_smtp_signed_webhook_and_teams_delivery(monkeypatch, app):
         is_redirect = False
 
     def fake_post(url, headers, timeout, allow_redirects=True, **body):
+        assert not db.session().in_transaction()
         # Signed webhooks send the exact signed bytes (`data=`); chat
         # providers still send a JSON document (`json=`).
         payload = body["json"] if "json" in body else json.loads(body["data"])
@@ -1459,15 +1461,12 @@ def test_process_outbox_commits_each_event_independently(monkeypatch, app):
         first_id, second_id = [row.id for row in OutboxEvent.query.order_by(OutboxEvent.id).all()]
 
         original_commit = db.session.commit
-        commit_count = {"n": 0}
 
         def failing_second_commit():
-            commit_count["n"] += 1
-            # Commit #1 is the claim phase (both events -> "Processing");
-            # commit #2 is the first event's own persist. Fail on #3, the
-            # second event's persist, so the first event's commit has
-            # already genuinely succeeded by the time the "crash" hits.
-            if commit_count["n"] == 3:
+            # Crash after the second claim is durable, independently of
+            # how many per-channel checkpoints the first event needed.
+            if any(isinstance(row, OutboxEvent) and row.id == second_id
+                   and row.state == "Completed" for row in db.session.dirty):
                 raise RuntimeError("simulated crash while processing the second event")
             return original_commit()
 
@@ -6798,6 +6797,13 @@ class _FakeIMAPConnection:
     def select(self, folder):
         return "OK", []
 
+    def response(self, code):
+        assert code == "UIDVALIDITY"
+        return code, [b"1"]
+
+    def uid(self, command, *args):
+        return getattr(self, command)(*args)
+
     def search(self, charset, criteria):
         return "OK", [b" ".join(self._raw_messages.keys())]
 
@@ -6842,7 +6848,7 @@ def test_client_email_inbox_creates_ticket_and_auto_creates_contact_and_org(app,
     raw.set_content("Please help, I can't log in.")
 
     fake_connection = _FakeIMAPConnection([raw.as_bytes()])
-    monkeypatch.setattr(app_module.imaplib, "IMAP4_SSL", lambda host, port: fake_connection)
+    monkeypatch.setattr(app_module.imaplib, "IMAP4_SSL", lambda host, port, timeout: fake_connection)
 
     with app.app_context():
         mailbox = db.session.get(ClientMailbox, mailbox_id)
@@ -6908,12 +6914,12 @@ def test_client_email_inbox_threads_reply_by_message_id_not_new_ticket(app, clie
     with app.app_context():
         mailbox = db.session.get(ClientMailbox, mailbox_id)
         fake_connection = _FakeIMAPConnection([first.as_bytes()])
-        monkeypatch.setattr(app_module.imaplib, "IMAP4_SSL", lambda host, port: fake_connection)
+        monkeypatch.setattr(app_module.imaplib, "IMAP4_SSL", lambda host, port, timeout: fake_connection)
         app_module._poll_client_mailbox(mailbox)
         assert ClientTicket.query.filter_by(contact_id=contact_id).count() == 1
 
         fake_connection_2 = _FakeIMAPConnection([reply.as_bytes()])
-        monkeypatch.setattr(app_module.imaplib, "IMAP4_SSL", lambda host, port: fake_connection_2)
+        monkeypatch.setattr(app_module.imaplib, "IMAP4_SSL", lambda host, port, timeout: fake_connection_2)
         app_module._poll_client_mailbox(mailbox)
         tickets = ClientTicket.query.filter_by(contact_id=contact_id).all()
         assert len(tickets) == 1, "the reply must thread into the existing ticket, not create a new one"
@@ -6948,7 +6954,7 @@ def test_client_email_inbox_skips_auto_generated_mail(app, client, monkeypatch):
     with app.app_context():
         mailbox = db.session.get(ClientMailbox, mailbox_id)
         fake_connection = _FakeIMAPConnection([autoreply.as_bytes()])
-        monkeypatch.setattr(app_module.imaplib, "IMAP4_SSL", lambda host, port: fake_connection)
+        monkeypatch.setattr(app_module.imaplib, "IMAP4_SSL", lambda host, port, timeout: fake_connection)
         processed = app_module._poll_client_mailbox(mailbox)
         assert processed == 0
         assert ClientTicket.query.filter_by(tenant_id=1, subject="Automatic reply: Out of office").first() is None

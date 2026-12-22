@@ -180,6 +180,7 @@ def recipients_of(message):
 
 def _transmit(message):
     """Sends with whatever settings are active: a service's or the legacy ones."""
+    _core()._renew_delivery()
     transport = _setting("MAIL_TRANSPORT", "smtp") or "smtp"
     handler = {
         "smtp": send_smtp, "microsoft_graph": send_microsoft_graph, "amazon_ses": send_amazon_ses,

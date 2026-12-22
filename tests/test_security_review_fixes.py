@@ -400,7 +400,7 @@ def _raw_email():
 def test_failed_inbound_email_stays_unread_for_retry(app, client, monkeypatch):
     mailbox_id = _mailbox(app)
     connection = _RecordingIMAP([_raw_email()])
-    monkeypatch.setattr(app_module.imaplib, "IMAP4_SSL", lambda host, port: connection)
+    monkeypatch.setattr(app_module.imaplib, "IMAP4_SSL", lambda host, port, timeout: connection)
 
     def failing(*args, **kwargs):
         raise RuntimeError("database unavailable")
@@ -415,7 +415,7 @@ def test_failed_inbound_email_stays_unread_for_retry(app, client, monkeypatch):
 def test_saved_inbound_email_is_marked_read(app, client, monkeypatch):
     mailbox_id = _mailbox(app)
     connection = _RecordingIMAP([_raw_email()])
-    monkeypatch.setattr(app_module.imaplib, "IMAP4_SSL", lambda host, port: connection)
+    monkeypatch.setattr(app_module.imaplib, "IMAP4_SSL", lambda host, port, timeout: connection)
     with app.app_context():
         assert app_module._poll_client_mailbox(db.session.get(ClientMailbox, mailbox_id)) == 1
     assert connection.stored_flags[b"1"] == "\\Seen"
@@ -427,7 +427,7 @@ def test_rate_limited_inbound_email_is_dropped_and_marked_read(app, client, monk
     # every poll and starve legitimate mail behind it.
     mailbox_id = _mailbox(app)
     connection = _RecordingIMAP([_raw_email()])
-    monkeypatch.setattr(app_module.imaplib, "IMAP4_SSL", lambda host, port: connection)
+    monkeypatch.setattr(app_module.imaplib, "IMAP4_SSL", lambda host, port, timeout: connection)
     monkeypatch.setattr(app_module, "route_rate_limit", lambda *args, **kwargs: False)
     with app.app_context():
         assert app_module._poll_client_mailbox(db.session.get(ClientMailbox, mailbox_id)) == 0

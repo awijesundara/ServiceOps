@@ -145,7 +145,7 @@ def _target_path(core, payload):
         return None
 
 
-def deliver(event):
+def deliver(event, *, endpoint_hash=None):
     """Send one notification.created outbox event to the recipient's browser
     subscriptions. Returns how many were delivered; gone subscriptions
     (404/410) are removed; other failures raise so the outbox retries."""
@@ -157,7 +157,10 @@ def deliver(event):
     payload = event.payload
     subscriptions = WebPushSubscription.query.filter_by(
         tenant_id=event.tenant_id, user_id=payload.get("user_id"),
-    ).all()
+    )
+    if endpoint_hash is not None:
+        subscriptions = subscriptions.filter_by(endpoint_hash=endpoint_hash)
+    subscriptions = subscriptions.populate_existing().all()
     if not subscriptions:
         return 0
     from serviceops_core.public_url import public_origin
@@ -180,6 +183,7 @@ def deliver(event):
     proxy_url = core.resolve_component_proxy_url("WEB_PUSH") if hasattr(core, "resolve_component_proxy_url") else None
     with httpx.Client(timeout=10.0, proxy=proxy_url, trust_env=False) as client:
         for subscription in subscriptions:
+            core._renew_delivery()
             if not endpoint_allowed(subscription.endpoint):
                 db.session.delete(subscription)
                 continue
@@ -197,6 +201,6 @@ def deliver(event):
                 db.session.delete(subscription)
             else:
                 failures.append(f"{urlsplit(subscription.endpoint).hostname}: HTTP {response.status_code}")
-    if failures and not delivered:
+    if failures:
         raise RuntimeError("; ".join(failures)[:900])
     return delivered
