@@ -263,6 +263,10 @@ def test_events_service_delivers_to_the_right_streams(pg_app, monkeypatch):
         loop.call_soon_threadsafe(stop.set)
         thread.join(timeout=5)
         web.shutdown()
+        web.server_close()
+        assert not thread.is_alive()
+        assert not asyncio.all_tasks(loop)
+        loop.close()
 
 
 def test_worker_wakes_on_an_outbox_signal(pg_app):

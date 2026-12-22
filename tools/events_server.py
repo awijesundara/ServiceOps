@@ -232,18 +232,35 @@ async def serve(stop, port=None, host="0.0.0.0", ready=None):
     """Run until `stop` is set. `ready` (optional) receives the bound port."""
     hub = Hub()
     async with httpx.AsyncClient(timeout=10.0, trust_env=False) as client:
-        server = await asyncio.start_server(lambda r, w: handle(r, w, hub, client), host,
-                                            PORT if port is None else port, limit=MAX_HEADER_BYTES)
+        handlers = {}
+
+        def accept(reader, writer):
+            if stop.is_set():
+                writer.close()
+                return
+            task = asyncio.create_task(handle(reader, writer, hub, client))
+            handlers[task] = writer
+            task.add_done_callback(handlers.pop)
+
+        server = await asyncio.start_server(accept, host, PORT if port is None else port, limit=MAX_HEADER_BYTES)
         listener = asyncio.create_task(listen(hub))
-        bound = server.sockets[0].getsockname()[1]
-        log.info("Events service on port %s", bound)
-        if ready is not None:
-            ready(bound)
-        async with server:
+        try:
+            bound = server.sockets[0].getsockname()[1]
+            log.info("Events service on port %s", bound)
+            if ready is not None:
+                ready(bound)
             await stop.wait()
+        finally:
+            # Closing a writer alone does not wake a handler waiting for
+            # queue.get(). Drain all tasks before releasing the HTTP client.
+            server.close()
             listener.cancel()
-            for stream in list(hub.streams):
-                stream.writer.close()
+            pending = list(handlers.items())
+            for task, writer in pending:
+                writer.close()
+                task.cancel()
+            await asyncio.gather(listener, *(task for task, _ in pending), return_exceptions=True)
+            await server.wait_closed()
 
 
 async def main():

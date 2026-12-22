@@ -266,7 +266,7 @@ def test_inbound_email_failure_retries_without_marking_seen(app, monkeypatch):
                 assert parts == '(BODY.PEEK[])'
                 return super().fetch(num, parts)
         connection = RetryIMAP([raw.as_bytes()])
-        monkeypatch.setattr(core.imaplib, 'IMAP4_SSL', lambda *args: connection)
+        monkeypatch.setattr(core.imaplib, 'IMAP4_SSL', lambda *args, **kwargs: connection)
         original = core._create_client_ticket_from_email
         monkeypatch.setattr(core, '_create_client_ticket_from_email', lambda *args: (_ for _ in ()).throw(RuntimeError('transient')))
         assert core._poll_client_mailbox(mailbox) == 0

@@ -29,7 +29,7 @@ from collections import Counter, defaultdict
 from datetime import date, datetime, time as dt_time, timedelta, timezone
 from email.message import EmailMessage
 from email.utils import formataddr
-from functools import wraps
+from functools import partial, wraps
 from urllib.parse import urlsplit, quote, urljoin, urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -387,6 +387,7 @@ def filter_conditions_breadcrumb(conditions, field_spec, value_labels=None):
 # create_app()'s internals. Star-imported (with an explicit __all__ in that
 # module) so every existing `from app import Ticket/db/now/...` caller --
 # tests, serviceops_core/*, tools/*, migrations/* -- keeps working unchanged.
+from serviceops_core.worker_cycle import mark_schedule_partial, mark_schedule_skipped
 from serviceops_models import *  # noqa: F401,F403
 from serviceops_core.request_cache import request_cache
 
@@ -1695,7 +1696,9 @@ def setting_value(key, default=None):
     fallback = default if default is not None else (
         os.getenv(key) if os.getenv(key) is not None else (definition or {}).get("default", ""))
     try:
-        rows = _request_setting_rows()
+        rows = db.session.info.get("outbox_settings") if has_app_context() else None
+        if rows is None:
+            rows = _request_setting_rows()
         row = rows.get(key) if rows is not None else db.session.get(PlatformSetting, key)
     except Exception:
         # Deliberately still falls back rather than raising -- this is called
@@ -1826,7 +1829,7 @@ def _apns_authorization_token():
     return token.decode() if isinstance(token, bytes) else token
 
 
-def deliver_mobile_push(event):
+def deliver_mobile_push(event, *, token_hash=None):
     """Deliver one notification event to every active installation.
 
     APNs responses are evaluated per device: expired/unregistered tokens are
@@ -1839,7 +1842,10 @@ def deliver_mobile_push(event):
     payload = event.payload
     devices = MobilePushDevice.query.filter_by(
         tenant_id=event.tenant_id, user_id=payload.get("user_id"), enabled=True,
-    ).all()
+    )
+    if token_hash is not None:
+        devices = devices.filter_by(token_hash=token_hash)
+    devices = devices.populate_existing().all()
     if not devices:
         return 0
     topic = setting_value("APNS_BUNDLE_ID", "")
@@ -1850,6 +1856,7 @@ def deliver_mobile_push(event):
     proxy_url = resolve_component_proxy_url("APNS")
     with httpx.Client(http2=True, timeout=10.0, proxy=proxy_url, trust_env=False) as client:
         for device in devices:
+            _renew_delivery()
             token = settings_cipher().decrypt(device.token_encrypted.encode()).decode()
             host = "api.sandbox.push.apple.com" if device.environment == "sandbox" else "api.push.apple.com"
             response = client.post(
@@ -2162,7 +2169,13 @@ def deliver_smtp(event):
     # serviceops_core.mail sends with the default email service, then the
     # fallback; with none saved, with the email platform settings.
     from serviceops_core.mail import send as send_mail
-    send_mail(message)
+    # Mail providers consult settings lazily, including during OAuth.
+    if "outbox_claim" in db.session.info:
+        db.session.info["outbox_settings"] = {row.key: row for row in PlatformSetting.query.all()}
+    try:
+        send_mail(message)
+    finally:
+        db.session.info.pop("outbox_settings", None)
     return True
 
 
@@ -2229,6 +2242,7 @@ def google_chat_post_message(connection, text, thread_name=None, message_id=None
     yet) tells the caller what thread a later reply should be linked to.
     """
     proxies = resolve_outbound_proxies(connection.configuration)
+    _renew_delivery()
     access_token = _google_service_account_access_token(
         connection.secret, {"https://www.googleapis.com/auth/chat.bot"}, proxies,
     )
@@ -2271,7 +2285,8 @@ def deliver_google_chat_interactive(event, connection):
     applies to arbitrary destinations does not apply to this path."""
     record_number = str(event.payload.get("target") or "").strip()
     text = provider_payload("google_chat", event.payload, connection.configuration)["text"]
-    thread_name = google_chat_post_message(connection, text)
+    message_id = "client-" + uuid.uuid5(uuid.NAMESPACE_URL, f"serviceops:{event.event_id}:{connection.id}").hex
+    thread_name = google_chat_post_message(connection, text, message_id=message_id)
     if record_number and thread_name:
         db.session.add(ChatThreadLink(
             connection_id=connection.id, thread_name=thread_name,
@@ -2336,6 +2351,7 @@ def deliver_webhook(event, connection):
     proxies = resolve_outbound_proxies(connection.configuration)
     max_redirects = 3
     for _ in range(max_redirects + 1):
+        _renew_delivery()
         if proxies:
             try:
                 response = requests.post(
@@ -2388,162 +2404,241 @@ def deliver_webhook(event, connection):
     raise RuntimeError("Webhook delivery exceeded the maximum redirect hops.")
 
 
-# Worst realistic case for the claim lease below: `limit` events each
-# attempting up to 3 channels (apns/smtp/webhook-or-connection) at the
-# per-request timeout used throughout this module (10s) -- rounded up
-# generously so a merely-slow (not stuck) batch never has an event's
-# lease expire out from under it mid-processing.
-OUTBOX_CLAIM_LEASE_SECONDS = 1800
+# The exact deadline doubles as a fencing token. A replacement claim can
+# only start after expiry, so its deadline is strictly later.
+OUTBOX_CLAIM_LEASE_SECONDS = 180
 
 
-def process_outbox(limit=50):
-    """Claims due events, delivers them, and records each outcome.
+class LostOutboxClaim(RuntimeError):
+    pass
 
-    Claiming and persisting are separate, short transactions so no
-    database transaction -- and therefore no row lock -- is held across
-    the actual outbound network calls, which can take up to ~10s each and
-    are attempted for as many as `limit` events in one pass. The
-    previous version claimed the whole batch with one
-    `SELECT ... FOR UPDATE` and committed once at the very end, holding
-    that lock (and a pooled connection) for the full batch's worst-case
-    delivery time: a single slow or unreachable channel held up every
-    other event in the batch, and a crash mid-batch rolled back
-    already-recorded deliveries for events that had, in fact, already
-    gone out -- the same class of bug found and fixed via load testing
-    in the FlowOps webhook dispatcher (see that project's server.py).
 
-    Claiming moves each event straight to "Processing" and commits
-    immediately, which both releases the row lock right away and stops
-    any other worker (multiple gunicorn workers/replicas all run this
-    loop) from picking up the same event. A "Processing" event whose
-    lease (`available_at`) has expired is treated as claimable again, so
-    a crash between claim and persist just delays that one event by up
-    to OUTBOX_CLAIM_LEASE_SECONDS rather than losing or double-delivering
-    it -- self-healing on the very next call, with no separate sweep.
+def _owned_event(event_id, deadline):
+    return OutboxEvent.query.filter(
+        OutboxEvent.id == event_id, OutboxEvent.state == "Processing",
+        OutboxEvent.available_at == deadline, OutboxEvent.available_at > now(),
+    )
+
+
+def _renew_delivery():
+    """Fence writes and release the pool connection before outbound I/O.
+
+    Only enabled inside the dispatcher. Keep already loaded objects readable
+    across this short commit, including push subscriptions and mail services.
     """
-    claim_deadline = now() + timedelta(seconds=OUTBOX_CLAIM_LEASE_SECONDS)
-    events = OutboxEvent.query.filter(
-        db.or_(
-            db.and_(OutboxEvent.state.in_(["Pending", "Retry"]), OutboxEvent.available_at <= now()),
-            db.and_(OutboxEvent.state == "Processing", OutboxEvent.available_at <= now()),
+    if not has_app_context():
+        return
+    session = db.session()
+    claim = session.info.get("outbox_claim")
+    if claim is None:
+        return
+    deadline = now() + timedelta(seconds=OUTBOX_CLAIM_LEASE_SECONDS)
+    with session.no_autoflush:
+        updated = _owned_event(*claim).update({"available_at": deadline}, synchronize_session=False)
+    if updated != 1:
+        session.rollback()
+        raise LostOutboxClaim("Outbox ownership changed or expired")
+    expire = session.expire_on_commit
+    try:
+        session.expire_on_commit = False
+        db.session.commit()
+        claim[1] = deadline
+        worker = session.info.get("outbox_worker")
+        if worker is not None:
+            worker.checkpoint(sys.modules[__name__])
+    finally:
+        session.expire_on_commit = expire
+
+
+def _outbox_targets(event):
+    """Enumerate current recipients. Recheck ownership again inside each push sender."""
+    if event.event_type == "notification.created":
+        owner = {"tenant_id": event.tenant_id, "user_id": event.payload.get("user_id")}
+        if setting_bool("APNS_ENABLED"):
+            devices = MobilePushDevice.query.filter_by(**owner, enabled=True).with_entities(
+                MobilePushDevice.token_hash,
+            ).order_by(MobilePushDevice.id).all()
+            for (key,) in devices:
+                yield "apns", None, key, partial(deliver_mobile_push, token_hash=key)
+        if setting_bool("WEB_PUSH_ENABLED", True):
+            from serviceops_core.webpush import deliver
+            subscriptions = WebPushSubscription.query.filter_by(**owner).with_entities(
+                WebPushSubscription.endpoint_hash,
+            ).order_by(WebPushSubscription.id).all()
+            for (key,) in subscriptions:
+                yield "webpush", None, key, partial(deliver, endpoint_hash=key)
+        if setting_bool("SMTP_ENABLED"):
+            yield "smtp", None, None, deliver_smtp
+    connections = IntegrationConnection.query.filter_by(
+        tenant_id=event.tenant_id, active=True,
+    ).order_by(IntegrationConnection.id).all()
+    for connection in connections:
+        if (event.event_type == "audit.created") != (connection.kind == "siem"):
+            continue
+        if connection_accepts_event(connection, event.event_type, event.payload):
+            yield connection.kind, connection, None, deliver_webhook
+
+
+def _lock_outbox_claim(claim):
+    with db.session.no_autoflush:
+        owned = _owned_event(*claim).with_for_update().populate_existing().first()
+    if owned is None:
+        db.session.rollback()
+        raise LostOutboxClaim("Outbox ownership changed before completion")
+    return owned
+
+
+def _dispatch_claim(event, claim, running, worker):
+    # Validate even when no channels are enabled. Never include payload data in errors.
+    try:
+        payload = event.payload
+        if not isinstance(payload, dict):
+            raise ValueError("Expected a JSON object")
+        if event.event_type == "notification.created":
+            user_id = payload.get("user_id")
+            if type(user_id) is not int or not 0 < user_id <= 2147483647:
+                raise ValueError("Invalid notification recipient")
+    except (TypeError, ValueError, RecursionError):
+        owned = _lock_outbox_claim(claim)
+        owned.state = "Dead"
+        owned.attempts += 1
+        owned.last_error = "Invalid outbox payload. Review the stored event before replay."
+        db.session.commit()
+        return
+
+    pending = []
+    failures = []
+    attempted = False
+    interrupted = False
+    for channel, connection, recipient, send in _outbox_targets(event):
+        connection_id = connection.id if connection else None
+        history = IntegrationDelivery.query.filter_by(
+            outbox_event_id=event.id, connection_id=connection_id,
         )
-    ).order_by(OutboxEvent.id).with_for_update(skip_locked=True).limit(limit).all()
-    for event in events:
-        event.state = "Processing"
-        event.available_at = claim_deadline
+        if not connection:
+            history = history.filter_by(channel=channel)
+        # A successful legacy channel receipt predates device IDs. Avoid
+        # replaying all of its recipients following an upgrade.
+        if recipient is not None:
+            history = history.filter(or_(
+                IntegrationDelivery.recipient_key == recipient, IntegrationDelivery.recipient_key.is_(None),
+            ))
+        if history.filter(IntegrationDelivery.state.in_(["Delivered", "Skipped"])).first():
+            attempted = True
+            continue
+        prior = history.filter_by(recipient_key=recipient, state="Failed").order_by(
+            IntegrationDelivery.id.desc(),
+        ).limit(5).all()
+        if len(prior) >= 5:
+            failures.append(f"{channel}: delivery attempts exhausted")
+            continue
+        current = now()
+        if prior and prior[0].retry_at and align_tz(prior[0].retry_at, current) > current:
+            pending.append(align_tz(prior[0].retry_at, current))
+            continue
+        destination = (event.tenant_id, channel, connection_id)
+        if worker is not None and worker.providers.paused(destination):
+            pending.append(current + timedelta(seconds=30))
+            continue
+        if not running():
+            interrupted = True
+            break
+        attempted = True
+        delivery = IntegrationDelivery(
+            outbox_event_id=event.id, connection_id=connection_id, channel=channel,
+            recipient_key=recipient, state="Sending", tenant_id=event.tenant_id,
+        )
+        db.session.add(delivery)
+        _renew_delivery()
+        try:
+            if connection:
+                delivery.status_code = send(event, connection)
+                delivery.state = "Delivered"
+            else:
+                delivery.state = "Delivered" if send(event) else "Skipped"
+        except LostOutboxClaim:
+            raise
+        except Exception as error:
+            failures.append(f"{connection.name if connection else channel}: {error}")
+            delivery.state = "Failed"
+            delivery.error = str(error)[:1000]
+            attempts = len(prior) + 1
+            if attempts < 5:
+                delivery.retry_at = now() + timedelta(seconds=2 ** attempts * 5)
+                pending.append(delivery.retry_at)
+        if worker is not None:
+            worker.providers.record(destination, delivery.state != "Failed")
+        _renew_delivery()
+
+    owned = _lock_outbox_claim(claim)
+    if not interrupted and (failures or not pending):
+        owned.attempts += 1
+    owned.last_error = "; ".join(failures)[:4000] or None
+    if interrupted or pending:
+        owned.state = "Retry"
+        owned.available_at = now() if interrupted else min(pending)
+        if not owned.last_error:
+            owned.last_error = "Delivery interrupted." if interrupted else "Destination awaiting retry."
+    elif failures:
+        owned.state = "Dead"
+    else:
+        owned.state = "Completed"
+        owned.completed_at = now()
+        if not attempted:
+            owned.last_error = "No delivery channels enabled."
     db.session.commit()
 
+
+def process_outbox(limit=50, *, running=lambda: True, budget_seconds=None, worker=None):
+    """Bound each pass and claim only the event about to be sent.
+
+    At-least-once delivery. An interrupted request can have succeeded remotely
+    even if the worker did not persist its receipt. Preserve that uncertainty.
+    """
+    started = time_module.monotonic()
+
+    def within_budget():
+        return running() and (budget_seconds is None or time_module.monotonic() - started < budget_seconds)
+
     processed = 0
-    for event in events:
-        failures = []
-        attempted = False
-        if setting_bool("APNS_ENABLED") and event.event_type == "notification.created":
-            prior = IntegrationDelivery.query.filter_by(
-                outbox_event_id=event.id, channel="apns",
-            ).filter(IntegrationDelivery.state.in_(["Delivered", "Skipped"])).first()
-            if not prior:
-                attempted = True
-                try:
-                    count = deliver_mobile_push(event)
-                    db.session.add(IntegrationDelivery(
-                        outbox_event_id=event.id, channel="apns",
-                        state="Delivered" if count else "Skipped",
-                        tenant_id=event.tenant_id,
-                    ))
-                except Exception as error:
-                    failures.append(f"apns: {error}")
-                    db.session.add(IntegrationDelivery(
-                        outbox_event_id=event.id, channel="apns", state="Failed",
-                        error=str(error)[:1000], tenant_id=event.tenant_id,
-                    ))
-        if setting_bool("WEB_PUSH_ENABLED", True) and event.event_type == "notification.created":
-            prior = IntegrationDelivery.query.filter_by(
-                outbox_event_id=event.id, channel="webpush",
-            ).filter(IntegrationDelivery.state.in_(["Delivered", "Skipped"])).first()
-            if not prior:
-                attempted = True
-                try:
-                    from serviceops_core.webpush import deliver as deliver_web_push
-                    count = deliver_web_push(event)
-                    db.session.add(IntegrationDelivery(
-                        outbox_event_id=event.id, channel="webpush",
-                        state="Delivered" if count else "Skipped",
-                        tenant_id=event.tenant_id,
-                    ))
-                except Exception as error:
-                    failures.append(f"webpush: {error}")
-                    db.session.add(IntegrationDelivery(
-                        outbox_event_id=event.id, channel="webpush", state="Failed",
-                        error=str(error)[:1000], tenant_id=event.tenant_id,
-                    ))
-        if setting_bool("SMTP_ENABLED") and event.event_type == "notification.created":
-            prior = IntegrationDelivery.query.filter_by(
-                outbox_event_id=event.id, channel="smtp",
-            ).filter(IntegrationDelivery.state.in_(["Delivered", "Skipped"])).first()
-            if not prior:
-                attempted = True
-                try:
-                    sent = deliver_smtp(event)
-                    db.session.add(IntegrationDelivery(
-                        outbox_event_id=event.id, channel="smtp",
-                        state="Delivered" if sent else "Skipped",
-                        tenant_id=event.tenant_id,
-                    ))
-                except Exception as error:
-                    failures.append(f"smtp: {error}")
-                    db.session.add(IntegrationDelivery(
-                        outbox_event_id=event.id, channel="smtp", state="Failed",
-                        error=str(error)[:1000], tenant_id=event.tenant_id,
-                    ))
-        for connection in IntegrationConnection.query.filter_by(
-            tenant_id=event.tenant_id, active=True
-        ).all():
-            if event.event_type == "audit.created" and connection.kind != "siem":
-                continue
-            if event.event_type != "audit.created" and connection.kind == "siem":
-                continue
-            if not connection_accepts_event(connection, event.event_type, event.payload):
-                continue
-            prior = IntegrationDelivery.query.filter_by(
-                outbox_event_id=event.id, connection_id=connection.id,
-                state="Delivered",
-            ).first()
-            if prior:
-                continue
-            attempted = True
-            try:
-                status = deliver_webhook(event, connection)
-                db.session.add(IntegrationDelivery(
-                    outbox_event_id=event.id, connection_id=connection.id,
-                    channel=connection.kind, state="Delivered",
-                    status_code=status, tenant_id=event.tenant_id,
-                ))
-            except Exception as error:
-                failures.append(f"{connection.name}: {error}")
-                db.session.add(IntegrationDelivery(
-                    outbox_event_id=event.id, connection_id=connection.id,
-                    channel=connection.kind, state="Failed",
-                    error=str(error)[:1000], tenant_id=event.tenant_id,
-                ))
-        event.attempts += 1
-        if failures:
-            event.last_error = "; ".join(failures)[:4000]
-            event.state = "Dead" if event.attempts >= 5 else "Retry"
-            event.available_at = now() + timedelta(
-                seconds=min(300, 2 ** event.attempts * 5)
-            )
-        else:
-            event.state = "Completed"
-            event.completed_at = now()
-            event.last_error = None if attempted else "No delivery channels enabled."
-        # Committed per event, not once for the whole batch: this is the
-        # actual fix -- see the docstring above. Each event's outcome (and
-        # any device/delivery-record side effects from the channels just
-        # attempted) is durable before moving on, so a slow or crashing
-        # later event in the batch can never roll back an earlier one that
-        # already succeeded.
+    due = OutboxEvent.query.filter(
+        OutboxEvent.state.in_(["Pending", "Retry", "Processing"]),
+        OutboxEvent.available_at <= now(),
+    )
+    ids = [row.id for row in due.with_entities(OutboxEvent.id).order_by(
+        OutboxEvent.available_at, OutboxEvent.id,
+    ).limit(limit).all()]
+    if not ids:
         db.session.commit()
-        processed += 1
+    for event_id in ids:
+        if not within_budget():
+            db.session.commit()
+            break
+        event = due.filter_by(id=event_id).with_for_update(skip_locked=True).populate_existing().first()
+        if event is None:
+            db.session.commit()
+            continue
+        deadline = now() + timedelta(seconds=OUTBOX_CLAIM_LEASE_SECONDS)
+        if event.state == "Processing":
+            IntegrationDelivery.query.filter_by(outbox_event_id=event_id, state="Sending").update({
+                "state": "Unknown", "error": "Worker interrupted. Provider acceptance unconfirmed.",
+            })
+        # SQLite ignores FOR UPDATE. Compare and set there as well.
+        if due.filter_by(id=event_id).update(
+            {"state": "Processing", "available_at": deadline}, synchronize_session=False,
+        ) != 1:
+            db.session.rollback()
+            continue
+        db.session.commit()
+        claim = [event_id, deadline]
+        db.session.info["outbox_claim"] = claim
+        try:
+            db.session.info["outbox_worker"] = worker
+            _dispatch_claim(event, claim, within_budget, worker)
+            processed += 1
+        finally:
+            db.session.info.pop("outbox_claim", None)
+            db.session.info.pop("outbox_worker", None)
     return processed
 
 
@@ -4700,7 +4795,7 @@ def _create_client_ticket_from_email(mailbox, parsed):
     ClientOrganization too (matching Freshdesk's documented "blacklist
     free-mail domains from company auto-linking" convention) -- otherwise
     falls back to the mailbox's configured default organization. Returns
-    None (message dropped, logged) if there's nowhere to attach the ticket
+    None (message deferred, logged) if there's nowhere to attach the ticket
     at all, rather than crashing the whole inbox poll on one bad sender."""
     tenant_id = mailbox.tenant_id
     contact = ClientContact.query.filter_by(tenant_id=tenant_id, email=parsed["from_email"]).first()
@@ -4717,8 +4812,8 @@ def _create_client_ticket_from_email(mailbox, parsed):
             organization = mailbox.default_organization
         if not organization:
             current_app.logger.warning(
-                "No organization available for inbound email from %s (mailbox=%s) -- dropping",
-                parsed["from_email"], mailbox.name,
+                "No organization available for inbound email (mailbox id=%s) -- deferring",
+                mailbox.id,
             )
             return None
         contact = ClientContact(
@@ -4730,7 +4825,7 @@ def _create_client_ticket_from_email(mailbox, parsed):
     group = client_sysops_group(tenant_id)
     if not group:
         current_app.logger.warning(
-            "No SysOps team configured for tenant %s -- dropping inbound email", tenant_id,
+            "No SysOps team configured for tenant %s -- deferring inbound email", tenant_id,
         )
         return None
     subject = (parsed["subject"] or "(no subject)")[:200]
@@ -4757,9 +4852,9 @@ def _process_one_inbound_email(mailbox, connection, msg_num):
     # it \Seen on the server). It is marked read only once it has been saved,
     # or deliberately dropped below, so a failure in between is retried on the
     # next poll instead of being lost.
-    status, msg_data = connection.fetch(msg_num, "(BODY.PEEK[])")
+    status, msg_data = connection.uid("fetch", msg_num, "(BODY.PEEK[])")
     if status != "OK" or not msg_data or not isinstance(msg_data[0], tuple):
-        return False
+        raise RuntimeError("IMAP message fetch failed")
     raw_bytes = msg_data[0][1]
     parsed = parse_inbound_email(raw_bytes)
     if parsed["is_auto_generated"] or not parsed["from_email"]:
@@ -4791,7 +4886,7 @@ def _process_one_inbound_email(mailbox, connection, msg_num):
     if is_new_ticket:
         ticket = _create_client_ticket_from_email(mailbox, parsed)
         if ticket is None:
-            return False
+            return None
     elif ticket.status in ("Solved", "Closed"):
         ticket.status = "Open"
 
@@ -4827,35 +4922,70 @@ def _process_one_inbound_email(mailbox, connection, msg_num):
 
 
 def _acknowledge_inbound_email(connection, msg_num):
-    status, _ = connection.store(msg_num, "+FLAGS", "\\Seen")
+    status, _ = connection.uid("store", msg_num, "+FLAGS", "\\Seen")
     if status != "OK":
         raise RuntimeError("IMAP acknowledgement failed; the committed message will be deduplicated on retry.")
 
 
 def _poll_client_mailbox(mailbox, limit=50):
+    """Rotate through stable IMAP UIDs and keep unresolved messages unread."""
     connection_cls = imaplib.IMAP4_SSL if mailbox.imap_use_ssl else imaplib.IMAP4
     with tunnel_through_proxy(resolve_smtp_proxy_url()):
-        connection = connection_cls(mailbox.imap_host, mailbox.imap_port)
+        connection = connection_cls(mailbox.imap_host, mailbox.imap_port, timeout=15)
     try:
         connection.login(mailbox.imap_username, mailbox.imap_password)
-        connection.select(mailbox.imap_folder)
-        status, data = connection.search(None, "UNSEEN")
+        status, _ = connection.select(mailbox.imap_folder)
         if status != "OK":
-            raise RuntimeError(f"IMAP search failed: {status}")
-        message_numbers = data[0].split()[:limit]
+            raise RuntimeError("IMAP folder selection failed")
+        _, validity = connection.response("UIDVALIDITY")
+        if not validity or not validity[0] or not validity[0].isdigit():
+            raise RuntimeError("IMAP UIDVALIDITY unavailable")
+        scope = [mailbox.imap_host, mailbox.imap_username, mailbox.imap_folder, int(validity[0])]
+        progress = json.loads(mailbox.poll_progress_json or "{}")
+        if progress.get("scope") != scope:
+            progress = {"scope": scope, "cursor": 0, "deferred": {}}
+        status, data = connection.uid("search", None, "UNSEEN")
+        if status != "OK" or not data or data[0] is None:
+            raise RuntimeError("IMAP search failed")
+        unseen = sorted(int(uid) for uid in data[0].split())
+        outstanding = {str(uid) for uid in unseen}
+        deferred = {uid: reason for uid, reason in progress["deferred"].items() if uid in outstanding}
+        progress["deferred"] = deferred
+        start = next((i for i, uid in enumerate(unseen) if uid > progress["cursor"]), 0)
         processed = 0
-        for msg_num in message_numbers:
+        # Avoid repeatedly spending the whole page on mail awaiting an
+        # administrator's routing change. Transient errors retry next pass.
+        current = now().timestamp()
+        examined = 0
+        for uid in unseen[start:] + unseen[:start]:
+            if examined >= limit:
+                break
+            if deferred.get(str(uid), {}).get("retry_after", 0) > current:
+                continue
+            examined += 1
             try:
-                if _process_one_inbound_email(mailbox, connection, msg_num):
-                    processed += 1
-            except Exception:
-                current_app.logger.exception(
-                    "Failed to process inbound email num=%s mailbox=%s", msg_num, mailbox.name,
-                )
+                result = _process_one_inbound_email(mailbox, connection, str(uid).encode("ascii"))
+                if result is None:
+                    db.session.rollback()
+                    deferred[str(uid)] = {"reason": "routing", "retry_after": current + 900}
+                else:
+                    deferred.pop(str(uid), None)
+                    processed += int(result)
+            except Exception as error:
                 db.session.rollback()
+                deferred[str(uid)] = {"reason": "processing"}
+                current_app.logger.warning("Inbound UID %s deferred for mailbox %s (%s)",
+                                           uid, mailbox.id, type(error).__name__)
+            progress["cursor"] = uid
+            touch_worker_heartbeat()
+        mailbox.poll_progress_json = json.dumps(progress, separators=(",", ":"))
         mailbox.last_polled_at = now()
-        mailbox.last_poll_status = "ok"
-        mailbox.last_poll_error = ""
+        mailbox.last_poll_status = "partial" if deferred else "ok"
+        mailbox.last_poll_error = (
+            f"{len(deferred)} unread messages deferred. Check routing and processing logs." if deferred else ""
+        )
+        if deferred:
+            mark_schedule_partial()
         db.session.commit()
         return processed
     finally:
@@ -4876,6 +5006,8 @@ def process_client_email_inbox(limit=50):
         try:
             processed += _poll_client_mailbox(mailbox, limit=limit)
         except Exception as error:
+            db.session.rollback()
+            mark_schedule_partial()
             mailbox.last_polled_at = now()
             mailbox.last_poll_status = "error"
             mailbox.last_poll_error = str(error)[:2000]
@@ -5050,6 +5182,7 @@ def process_data_retention_purge(limit=200):
             processed += purged
         except Exception:
             db.session.rollback()
+            mark_schedule_partial()
             current_app.logger.exception(
                 "Data retention purge failed for tenant=%s record_type=client_contact", policy.tenant_id,
             )
@@ -5515,7 +5648,12 @@ def process_kpi_snapshot_schedule(limit=50):
     interval = timedelta(hours=24)
     current = now()
     processed = 0
-    tenants = Tenant.query.filter_by(active=True).order_by(Tenant.id).limit(limit).all()
+    tenants = Tenant.query.outerjoin(KpiSnapshotState, Tenant.id == KpiSnapshotState.tenant_id).filter(
+        Tenant.active.is_(True),
+        or_(KpiSnapshotState.last_run_at.is_(None), KpiSnapshotState.last_run_at <= current - interval),
+    ).order_by(KpiSnapshotState.last_run_at.asc().nullsfirst(), Tenant.id).limit(limit).all()
+    if not tenants:
+        mark_schedule_skipped()
     for tenant in tenants:
         try:
             state = db.session.get(KpiSnapshotState, tenant.id)
@@ -5533,6 +5671,7 @@ def process_kpi_snapshot_schedule(limit=50):
             processed += 1
         except Exception:  # noqa: BLE001 - one tenant's failure must never block others
             db.session.rollback()
+            mark_schedule_partial()
             current_app.logger.exception("KPI snapshot capture failed for tenant %s", tenant.id)
     return processed
 
@@ -5547,14 +5686,11 @@ def process_contract_alerts():
     # Notice periods are counted in days: a look every quarter of an hour is
     # plenty, and the worker calls this on every pass.
     if _contract_alerts_checked[0] is not None and time_module.monotonic() - _contract_alerts_checked[0] < 900:
+        mark_schedule_skipped()
         return 0
+    count = send_contract_alerts()
     _contract_alerts_checked[0] = time_module.monotonic()
-    try:
-        return send_contract_alerts()
-    except Exception:  # noqa: BLE001 - never stop the worker loop
-        db.session.rollback()
-        current_app.logger.exception("Contract alert run failed")
-        return 0
+    return count
 
 
 def touch_worker_heartbeat():
@@ -5747,6 +5883,7 @@ def _run_integration_sync_job(job, assert_owned):
 
     def progress(path, count, total):
         assert_owned()
+        touch_worker_heartbeat()
         path_processed[path] = path_processed.get(path, 0) + count
         if isinstance(total, int):
             path_totals[path] = total
@@ -5819,7 +5956,16 @@ def process_ldap_sync_schedule(limit=50):
     interval = timedelta(minutes=max(setting_int("LDAP_SYNC_INTERVAL_MINUTES", 60), 15))
     current = now()
     processed = 0
-    tenants = Tenant.query.filter_by(active=True).order_by(Tenant.id).limit(limit).all()
+    tenants = Tenant.query.outerjoin(LdapSyncState, Tenant.id == LdapSyncState.tenant_id).filter(
+        Tenant.active.is_(True),
+        or_(LdapSyncState.last_run_at.is_(None),
+            LdapSyncState.last_run_at <= current - interval * 4,
+            db.and_(LdapSyncState.last_run_at <= current - interval,
+                    or_(LdapSyncState.last_status.is_(None),
+                        LdapSyncState.last_status.notin_(["error", "skipped"])))),
+    ).order_by(LdapSyncState.last_run_at.asc().nullsfirst(), Tenant.id).limit(limit).all()
+    if not tenants:
+        mark_schedule_skipped()
     for tenant in tenants:
         try:
             state = db.session.get(LdapSyncState, tenant.id)
@@ -5842,15 +5988,19 @@ def process_ldap_sync_schedule(limit=50):
                 summary = sync_directory(tenant.id, dry_run=False)
                 state.last_run_at = current
                 state.last_status = "ok" if not summary.get("errors") else "partial"
+                if summary.get("errors"):
+                    mark_schedule_partial()
                 state.last_error = None
             except DirectorySyncError as error:
                 state.last_run_at = current
+                mark_schedule_partial()
                 state.last_status = "skipped"
                 state.last_error = str(error)
             db.session.commit()
             processed += 1
         except Exception as error:  # noqa: BLE001 - one tenant's failure must never block others
             db.session.rollback()
+            mark_schedule_partial()
             current_app.logger.error(
                 "LDAP scheduled sync failed for tenant %s: %s", tenant.id, type(error).__name__
             )
@@ -5880,10 +6030,33 @@ def process_discovery_schedule(limit=50):
 
     current = now()
     processed = 0
-    targets = DiscoveryTarget.query.filter_by(active=True, schedule_enabled=True).order_by(
-        DiscoveryTarget.id
-    ).limit(limit).all()
-    for target in targets:
+    # Intervals vary by target. Page through lightweight metadata until
+    # enough eligible targets are found, without carrying a cursor over commits.
+    candidates = []
+    cursor = 0
+    while len(candidates) < limit:
+        page = db.session.query(
+            DiscoveryTarget.id, DiscoveryTarget.last_run_at, DiscoveryTarget.schedule_interval_minutes,
+        ).filter_by(active=True, schedule_enabled=True).filter(
+            DiscoveryTarget.id > cursor,
+        ).order_by(DiscoveryTarget.id).limit(200).all()
+        if not page:
+            break
+        cursor = page[-1].id
+        for row in page:
+            if not row.last_run_at or current - align_tz(row.last_run_at, current) >= timedelta(
+                minutes=max(row.schedule_interval_minutes, 5)
+            ):
+                candidates.append(row.id)
+                if len(candidates) == limit:
+                    break
+    if not candidates:
+        mark_schedule_skipped()
+    for target_id in candidates:
+        touch_worker_heartbeat()
+        target = DiscoveryTarget.query.filter_by(id=target_id, active=True, schedule_enabled=True).first()
+        if target is None:
+            continue
         interval = timedelta(minutes=max(target.schedule_interval_minutes, 5))
         if target.last_run_at:
             last_run = target.last_run_at
@@ -5926,6 +6099,7 @@ def process_discovery_schedule(limit=50):
         except Exception as error:  # noqa: BLE001 - one target's failure must never block others
             db.session.rollback()
             target = db.session.get(DiscoveryTarget, target.id)
+            mark_schedule_partial()
             target.last_run_status = "error"
             target.last_run_summary = type(error).__name__
             current_app.logger.error(
@@ -5938,13 +6112,27 @@ def process_discovery_schedule(limit=50):
 
 
 def process_workflow_jobs(limit=50):
-    jobs = WorkflowJob.query.filter(
+    # A commit releases all locks in the transaction. Keep only candidate
+    # IDs across commits and acquire fresh ownership before each transition.
+    due = WorkflowJob.query.filter(
         WorkflowJob.state.in_(["Pending", "Retry", "Waiting", "Rate Limited"]),
         WorkflowJob.available_at <= now(),
-    ).order_by(WorkflowJob.id).with_for_update(skip_locked=True).limit(limit).all()
+    )
+    ids = [row.id for row in due.with_entities(WorkflowJob.id).order_by(WorkflowJob.id).limit(limit)]
     processed = 0
-    for job in jobs:
+    for job_id in ids:
+        job = due.filter_by(id=job_id).with_for_update(skip_locked=True).populate_existing().first()
+        if job is None:
+            continue
         try:
+            if job.state == "Waiting":
+                resume = db.session.query(func.max(WorkflowExecution.resume_at)).filter_by(
+                    job_id=job.id, state="Waiting",
+                ).scalar()
+                if resume and align_tz(resume, now()) > now():
+                    job.available_at = resume
+                    db.session.commit()
+                    continue
             job.state = "Running"
             matches = simulate_workflows(job.event_type, job.context, job.tenant_id)
             outputs = []
@@ -6036,7 +6224,9 @@ def process_workflow_jobs(limit=50):
             db.session.commit()
         except Exception as error:
             db.session.rollback()
-            claimed = db.session.get(WorkflowJob, job.id)
+            claimed = due.filter_by(id=job_id).with_for_update(skip_locked=True).populate_existing().first()
+            if claimed is None:
+                continue
             execution = WorkflowExecution.query.filter_by(
                 job_id=claimed.id
             ).order_by(WorkflowExecution.id.desc()).first()
@@ -8350,30 +8540,25 @@ def create_app(test_config=None):
         app.extensions["ipfs_projection"].start_checkpoint_loop()
 
         def ipfs_background_worker():
+            from serviceops_core.worker_cycle import WorkerCycle
+            core = sys.modules[__name__]
+            cycle = WorkerCycle()
             with app.app_context():
                 while True:
                     processed = 0
                     try:
                         with app.extensions["ipfs_projection"]._lock:
-                            processed = (
-                                process_sla_breaches() + process_workflow_schedules()
-                                + process_workflow_jobs() + process_outbox()
-                                + process_ldap_sync_schedule() + process_kpi_snapshot_schedule()
-                                + process_rt_import_jobs() + process_discovery_schedule()
-                                + process_client_escalation_policies() + process_client_email_inbox()
-                                + process_data_retention_purge() + process_google_chat_pubsub_schedule()
-                                + process_contract_alerts() + purge_expired_rows()
-                            )
-                            process_performance_sample_schedule()
-                            process_update_check_schedule()
-                            heartbeat = db.session.get(PlatformSetting, "WORKER_LAST_HEARTBEAT")
-                            if not heartbeat:
-                                heartbeat = PlatformSetting(
-                                    key="WORKER_LAST_HEARTBEAT", tenant_id=1, encrypted=False,
-                                )
-                                db.session.add(heartbeat)
-                            heartbeat.value = now().isoformat()
-                            db.session.commit()
+                            processed = cycle.run((
+                                process_sla_breaches, process_workflow_schedules,
+                                process_workflow_jobs, process_outbox,
+                                process_ldap_sync_schedule, process_kpi_snapshot_schedule,
+                                process_rt_import_jobs, process_discovery_schedule,
+                                process_client_escalation_policies, process_client_email_inbox,
+                                process_data_retention_purge, process_google_chat_pubsub_schedule,
+                                process_contract_alerts, purge_expired_rows,
+                                process_performance_sample_schedule, process_update_check_schedule,
+                            ), core, app.logger)
+                            cycle.try_publish(core)
                     except Exception:
                         app.logger.exception("Unhandled error in the IPFS background worker loop")
                         with app.extensions["ipfs_projection"]._lock:

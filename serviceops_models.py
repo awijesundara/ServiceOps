@@ -1126,6 +1126,11 @@ class OutboxEvent(db.Model):
 
 
 class IntegrationDelivery(db.Model):
+    __table_args__ = (
+        db.Index("ix_delivery_event_destination", "outbox_event_id", "connection_id", "channel", "recipient_key"),
+    )
+    recipient_key = db.Column(db.String(64))
+    retry_at = db.Column(db.DateTime(timezone=True))
     id = db.Column(db.Integer, primary_key=True)
     outbox_event_id = db.Column(
         db.Integer, db.ForeignKey("outbox_event.id"), nullable=False
@@ -1417,6 +1422,7 @@ class ClientMailbox(db.Model):
     from_name = db.Column(db.String(160), nullable=False, default="")
     default_organization_id = db.Column(db.Integer, db.ForeignKey("client_organization.id"))
     auto_create_organization_by_domain = db.Column(db.Boolean, nullable=False, default=True)
+    poll_progress_json = db.Column(db.Text)
     last_polled_at = db.Column(db.DateTime(timezone=True))
     last_poll_status = db.Column(db.String(20), nullable=False, default="never_run")
     last_poll_error = db.Column(db.Text, nullable=False, default="")

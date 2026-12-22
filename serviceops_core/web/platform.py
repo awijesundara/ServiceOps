@@ -16,6 +16,7 @@ from flask_login import current_user, login_required
 from sqlalchemy import func
 
 import app as core
+from serviceops_core.worker_cycle import failed_jobs
 from app import (
     flush_request_metrics,
     align_tz,
@@ -242,6 +243,8 @@ def register(app):
             checks["worker"] = {"ok": heartbeat_age is not None and heartbeat_age < 30, "age_seconds": heartbeat_age}
         except (TypeError, ValueError):
             checks["worker"] = {"ok": False, "reason": "invalid heartbeat"}
+        if checks["database"]["ok"]:
+            checks["worker"]["failed_jobs"] = len(failed_jobs(core))
         upload_folder = app.config["UPLOAD_FOLDER"]
         checks["uploads"] = {
             "ok": os.path.isdir(upload_folder) and os.access(upload_folder, os.R_OK | os.W_OK),
@@ -275,6 +278,13 @@ def register(app):
                 worker_up = int((now() - align_tz(datetime.fromisoformat(heartbeat.value), now())) < timedelta(seconds=30))
             except (TypeError, ValueError):
                 pass
+        failures = failed_jobs(core)
+        queue = core.OutboxEvent.query.filter(
+            core.OutboxEvent.state.in_(["Pending", "Retry", "Processing"]),
+            core.OutboxEvent.available_at <= now(),
+        )
+        depth, oldest = queue.with_entities(func.count(core.OutboxEvent.id), func.min(core.OutboxEvent.available_at)).one()
+        age = max(0, (now() - align_tz(oldest, now())).total_seconds()) if oldest else 0
         error_hour = ApplicationLog.query.filter(
             ApplicationLog.level.in_(["ERROR", "CRITICAL"]),
             ApplicationLog.created_at >= now() - timedelta(hours=1),
@@ -287,6 +297,9 @@ def register(app):
             f'serviceops_info{{version="{display_version()}"}} 1',
             "# HELP serviceops_worker_up Whether the worker heartbeat is fresh.",
             "# TYPE serviceops_worker_up gauge", f"serviceops_worker_up {worker_up}",
+            "# TYPE serviceops_worker_failed_jobs gauge", f"serviceops_worker_failed_jobs {len(failures)}",
+            "# TYPE serviceops_outbox_due gauge", f"serviceops_outbox_due {depth}",
+            "# TYPE serviceops_outbox_oldest_due_seconds gauge", f"serviceops_outbox_oldest_due_seconds {age:.0f}",
             "# HELP serviceops_application_errors_last_hour Error and critical records in the last hour.",
             "# TYPE serviceops_application_errors_last_hour gauge",
             f"serviceops_application_errors_last_hour {error_hour}",

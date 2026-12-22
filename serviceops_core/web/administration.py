@@ -21,6 +21,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import selectinload
 
 import app as core
+from serviceops_core.worker_cycle import failed_jobs
 from serviceops_core.approval_groups import AUTHORITIES as APPROVAL_AUTHORITIES, linked_group_ids, set_authority_groups
 from serviceops_core.identity import normalize_email
 from serviceops_core.task_lifecycle import FINISHED_TICKET_STATES
@@ -1218,8 +1219,8 @@ def register(app):
         # Capped tightly: this runs synchronously in the request thread, and
         # each event may make an SMTP/webhook call with its own network
         # timeout. The background tools/outbox_worker.py is the primary,
-        # unbounded drain path; this route is a manual nudge, not a bulk tool.
-        count = process_outbox(limit=5)
+        # drain path; this route is a manual nudge, not a bulk tool.
+        count = process_outbox(limit=5, budget_seconds=15)
         audit("integration process", "Outbox", f"{count} event(s)")
         db.session.commit()
         flash(tr("Processed {count} outbox event(s).", count=count), "success")
@@ -1733,7 +1734,7 @@ def register(app):
             app_version=display_version(),
             app_start_time=APP_START_TIME,
             db_healthy=db_healthy, db_latency_ms=db_latency_ms,
-            worker_healthy=worker_healthy, worker_last_seen=worker_last_seen,
+            worker_healthy=worker_healthy, worker_last_seen=worker_last_seen, worker_failures=failed_jobs(core) if db_healthy else [],
             active_users=active_users, active_user_count=len(active_users),
             active_mobile_user_ids=active_mobile_user_ids,
             error_rows=error_rows, page=page, pages=pages, total_errors=total_errors,

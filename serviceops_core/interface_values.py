@@ -585,6 +585,7 @@ VALUES = (
     translatable('SendGrid (API)'),
     translatable('SendGrid (SMTP)'),
     translatable('SendGrid, Mailgun or Postmark API key'),
+    translatable('Sending'),
     translatable('Sendmail program path'),
     translatable("Sent to a contract's owner (or the administrators) once the last day to give notice is reached."),
     translatable("Sent to a team manager when a client ticket breaches its organization's escalation threshold."),
