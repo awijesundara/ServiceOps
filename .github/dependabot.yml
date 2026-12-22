@@ -19,3 +19,8 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    groups:
+      # The analysis step requires the exact version used for initialization.
+      codeql-actions:
+        patterns:
+          - "github/codeql-action*"
