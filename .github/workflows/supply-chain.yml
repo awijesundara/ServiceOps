@@ -279,7 +279,9 @@ jobs:
           admin_password="E2E-$(openssl rand -hex 18)"
           postgres_password="$(openssl rand -hex 24)"
           secret_key="$(openssl rand -hex 32)"
-          settings_key="$(python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())' 2>/dev/null || openssl rand -base64 32)"
+          # Fernet needs URL-safe base64. cryptography is not installed on the runner yet, and plain
+          # `openssl rand -base64` output (with + and /) made /push/config fail with HTTP 500.
+          settings_key="$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '\n')"
           echo "::add-mask::${admin_password}"
           echo "::add-mask::${postgres_password}"
           echo "::add-mask::${secret_key}"
