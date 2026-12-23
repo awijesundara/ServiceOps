@@ -132,6 +132,9 @@ MSG
 %config(noreplace) %{_sysconfdir}/logrotate.d/serviceops
 
 %changelog
+* Wed Dec 23 2026 ServiceOps Maintainer <serviceops-maintainer@users.noreply.github.com> - 1.114.18-1
+- Publish governed release artifacts with synchronized installation documentation.
+
 * Tue Nov 24 2026 ServiceOps Maintainer <serviceops-maintainer@users.noreply.github.com> - 1.114.17-1
 - Publish governed release artifacts with synchronized installation documentation.
 
