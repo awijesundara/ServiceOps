@@ -9,7 +9,7 @@ alembic==1.20.1
 # mistake upstream. Pinned to the last release before it.
 Mako==1.4.3
 Flask-Login==0.6.3
-Authlib==1.9.12
+Authlib==1.10.0
 joserfc==1.8.0
 ldap3==2.9.1
 requests==2.34.2
@@ -18,7 +18,7 @@ urllib3==2.8.1
 # Offline deployment support: install the binary extra as a fallback when
 # `libpq5` cannot be obtained. Production builds remove that extra whenever
 # Debian's patched libpq is available, avoiding vulnerable bundled libraries.
-psycopg[binary]==3.3.10
+psycopg[binary]==3.3.11
 gunicorn==27.0.1
 Werkzeug==3.1.9
 setuptools==84.2.1
@@ -27,6 +27,6 @@ argon2-cffi==25.1.0
 pyotp==2.12.5
 pysnmp==7.1.38
 dnspython==2.9.2
-boto3==1.45.5
+boto3==1.45.9
 webauthn==3.1.0
 httpx[http2]==0.29.0
